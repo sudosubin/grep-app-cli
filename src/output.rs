@@ -314,15 +314,169 @@ fn match_byte_ranges(line: &str, query: &str, case_sensitive: bool) -> Vec<(usiz
             start = abs + query.len();
         }
     } else {
-        let lower_line = line.to_lowercase();
+        // `to_lowercase` can change a character's byte length (İ → i̇, KELVIN SIGN → k),
+        // so match offsets in the lowercased line are not valid in `line`. Map them back.
+        let (lower_line, origin) = lowercase_with_origins(line);
+        if origin.len() != lower_line.len() + 1 {
+            return ranges;
+        }
         let lower_query = query.to_lowercase();
         let mut start = 0;
         while let Some(pos) = lower_line[start..].find(&lower_query) {
             let abs = start + pos;
-            ranges.push((abs, abs + lower_query.len()));
-            start = abs + lower_query.len();
+            let end = abs + lower_query.len();
+            ranges.push(original_match_range(line, &origin, abs, end));
+            start = end;
         }
     }
 
     ranges
+}
+
+/// Lowercase `line` and record, for every byte of the result, the starting byte
+/// index of the original character that produced it. The extra last entry is
+/// `line.len()`.
+///
+/// Matching still uses [`str::to_lowercase`] so context-sensitive mappings such as
+/// Greek final sigma stay the same. Each original character contributes as many
+/// origin entries as its isolated lowercase form has bytes; that length matches
+/// `str::to_lowercase` for default Unicode case conversion.
+fn lowercase_with_origins(line: &str) -> (String, Vec<usize>) {
+    let lower_line = line.to_lowercase();
+    let mut origin = Vec::with_capacity(lower_line.len() + 1);
+    for (at, ch) in line.char_indices() {
+        let produced: usize = ch.to_lowercase().map(char::len_utf8).sum();
+        origin.resize(origin.len() + produced, at);
+    }
+    origin.push(line.len());
+    (lower_line, origin)
+}
+
+/// Convert a non-empty byte range in the lowercased line to a non-empty range on
+/// original character boundaries.
+///
+/// A match may cover only part of a character's lowercase expansion (query `i` in
+/// `İ`). Both ends then map to the same original character, so the end is widened
+/// to the next original character boundary.
+fn original_match_range(
+    line: &str,
+    origin: &[usize],
+    lower_start: usize,
+    lower_end: usize,
+) -> (usize, usize) {
+    let start = origin[lower_start];
+    let last_orig = origin[lower_end - 1];
+    let mut end = next_char_end(line, last_orig);
+    if start >= end {
+        end = next_char_end(line, start);
+    }
+    (start, end)
+}
+
+fn next_char_end(line: &str, at: usize) -> usize {
+    line[at..]
+        .chars()
+        .next()
+        .map(|ch| at + ch.len_utf8())
+        .unwrap_or(line.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syntect::highlighting::{Color, FontStyle, Style};
+
+    fn slice_matches<'a>(line: &'a str, query: &str) -> Vec<&'a str> {
+        match_byte_ranges(line, query, false)
+            .into_iter()
+            .map(|(start, end)| {
+                assert!(
+                    start < end,
+                    "highlighted range must be non-empty: {start}..{end} in {line:?}"
+                );
+                assert!(
+                    line.is_char_boundary(start) && line.is_char_boundary(end),
+                    "range {start}..{end} is not on char boundaries of {line:?}"
+                );
+                &line[start..end]
+            })
+            .collect()
+    }
+
+    fn plain_style() -> Style {
+        Style {
+            foreground: Color::WHITE,
+            background: Color::BLACK,
+            font_style: FontStyle::empty(),
+        }
+    }
+
+    #[test]
+    fn case_insensitive_ascii_ranges_match_simple_find() {
+        let line = "Hello HELLO hello";
+        let query = "hello";
+        assert_eq!(
+            match_byte_ranges(line, query, false),
+            vec![(0, 5), (6, 11), (12, 17)]
+        );
+        assert_eq!(slice_matches(line, query), vec!["Hello", "HELLO", "hello"]);
+    }
+
+    #[test]
+    fn case_insensitive_turkish_dotted_i_maps_to_original_bytes() {
+        // İ (U+0130) is 2 bytes and lowercases to i + combining dot (3 bytes).
+        let line = "İşlem tamam";
+        assert_eq!(slice_matches(line, "şlem"), vec!["şlem"]);
+        assert_eq!(match_byte_ranges(line, "şlem", false), vec![(2, 7)]);
+        // Slicing the original line with those offsets must not panic.
+        let _ = &line[2..7];
+    }
+
+    #[test]
+    fn case_insensitive_kelvin_sign_maps_to_original_bytes() {
+        // U+212A KELVIN SIGN is 3 bytes and lowercases to ASCII 'k' (1 byte).
+        let kelvin = "\u{212A}";
+        let line = format!("temp {kelvin}elvin");
+        let expected = format!("{kelvin}elvin");
+        assert_eq!(slice_matches(&line, "kelvin"), vec![expected.as_str()]);
+        let start = "temp ".len();
+        assert_eq!(
+            match_byte_ranges(&line, "k", false),
+            vec![(start, start + kelvin.len())]
+        );
+    }
+
+    #[test]
+    fn case_insensitive_i_in_dotted_i_is_never_empty() {
+        // Query `i` matches only the first lowercased byte of İ, so a naive
+        // origin map yields an empty range. Highlighting must cover the whole İ.
+        let line = "İ";
+        let ranges = match_byte_ranges(line, "i", false);
+        assert_eq!(ranges.len(), 1);
+        let (start, end) = ranges[0];
+        assert!(start < end, "i-in-İ range must not be empty");
+        assert_eq!(&line[start..end], "İ");
+        assert_eq!(slice_matches("xİy", "i"), vec!["İ"]);
+    }
+
+    #[test]
+    fn highlight_matches_does_not_panic_on_length_changing_lowercase() {
+        let printer = Printer::new();
+        let style = plain_style();
+        for (line, query) in [
+            ("İşlem tamam", "şlem"),
+            ("İ", "i"),
+            ("\u{212A}elvin", "kelvin"),
+            ("Hello", "hello"),
+        ] {
+            let out = printer.highlight_matches(&[(style, line)], line, query, false);
+            for ch in line.chars() {
+                assert!(
+                    out.contains(ch),
+                    "highlighted output lost {ch:?} from {line:?}"
+                );
+            }
+            assert!(!out.is_empty());
+        }
+    }
 }
