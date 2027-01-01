@@ -39,5 +39,6 @@ async fn main() -> Result<()> {
         output::Printer::new().print_results(&results, query, cli.match_case);
     }
 
-    client.cancel().await
+    client.cancel().await?;
+    Ok(())
 }
